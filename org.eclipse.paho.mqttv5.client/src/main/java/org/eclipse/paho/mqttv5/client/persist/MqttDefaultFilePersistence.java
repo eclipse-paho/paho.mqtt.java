@@ -50,15 +50,9 @@ public class MqttDefaultFilePersistence implements MqttClientPersistence {
 	private File clientDir = null;
 	private FileLock fileLock = null;
 	
-	//TODO
-	private static FilenameFilter FILENAME_FILTER;
-	
-	private static FilenameFilter getFilenameFilter(){
-		if(FILENAME_FILTER == null){
-			FILENAME_FILTER =  new PersistenceFileNameFilter(MESSAGE_FILE_EXTENSION);
-		}
-		return FILENAME_FILTER;
-	}
+        // Use a static constant to avoid redundant creation and potential concurrency issues
+        private static final FilenameFilter FILENAME_FILTER =
+                        new PersistenceFileNameFilter(MESSAGE_FILE_EXTENSION);
 	
 	public MqttDefaultFilePersistence()  { //throws MqttPersistenceException {
 		this(System.getProperty("user.dir"));
@@ -248,7 +242,7 @@ public class MqttDefaultFilePersistence implements MqttClientPersistence {
 	
 	private File[] getFiles() throws MqttPersistenceException {
 		checkIsOpen();
-		File[] files = clientDir.listFiles(getFilenameFilter());
+                File[] files = clientDir.listFiles(FILENAME_FILTER);
 		if (files == null) {
 			throw new MqttPersistenceException();
 		}
