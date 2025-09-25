@@ -222,7 +222,12 @@ public class MqttException extends Exception {
 	 * @return the detail message, which may be <code>null</code>.
 	 */
 	public String getMessage() {
-		return MessageCatalog.getMessage(reasonCode);
+        String details = MessageCatalog.getMessage(reasonCode);
+        if (details == null || details.isEmpty()) {
+            return "MqttException (" + reasonCode + ")";
+        } else {
+            return details + " (" + reasonCode + ")";
+        }
 	}
 	
 	/**
@@ -230,7 +235,7 @@ public class MqttException extends Exception {
 	 * @return a <code>String</code> representation of this exception.
 	 */
 	public String toString() {
-		String result = getMessage() + " (" + reasonCode + ")";
+		String result = getMessage();
 		if (cause != null) {
 			result = result + " - " + cause.toString();
 		}
