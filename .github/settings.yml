@@ -1,0 +1,10 @@
+_extends: .github:team-defaults/base/settings.yml
+repository:
+  # The name of the repository. Changing this will rename the repository
+  name: external-paho-mqtt-java
+
+  # A short description of the repository that will show up on GitHub
+  description: ''
+
+  # Superseded by the metrics collector project
+  archived: true
