@@ -470,7 +470,7 @@ public class MqttProperties {
 					} else if (identifier == REASON_STRING_IDENTIFIER) {
 						reasonString = MqttDataTypes.decodeUTF8(inputStream);
 					} else if (identifier == RECEIVE_MAXIMUM_IDENTIFIER) {
-						receiveMaximum = (int) inputStream.readShort();
+						receiveMaximum = (int) inputStream.readUnsignedShort();
 					} else if (identifier == TOPIC_ALIAS_MAXIMUM_IDENTIFIER) {
 						topicAliasMaximum = (int) inputStream.readShort();
 					} else if (identifier == TOPIC_ALIAS_IDENTIFIER) {
