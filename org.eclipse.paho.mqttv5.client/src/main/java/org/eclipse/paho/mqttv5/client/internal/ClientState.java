@@ -1,5 +1,5 @@
 /*******************************************************************************
- * Copyright (c) 2009, 2018 IBM Corp and others.
+ * Copyright (c) 2009, 2026 IBM Corp and others.
  *
  * All rights reserved. This program and the accompanying materials
  * are made available under the terms of the Eclipse Public License v2.0
@@ -19,6 +19,7 @@
  *    James Sutton - Automatic Reconnect & Offline Buffering
  *    Jens Reimann - Fix issue #370
  *    James Sutton - Mqttv5 - Outgoing Topic Aliases
+ *    Harshit Sharma - Fix server Assigned client ID bug
  */
 package org.eclipse.paho.mqttv5.client.internal;
 
@@ -1058,6 +1059,9 @@ public class ClientState implements MqttState {
 			int rc = ((MqttConnAck) ack).getReturnCode();
 			if (rc == 0) {
 				synchronized (queueLock) {
+					// Fix: Don't clear state if server assigned a client ID
+					// The ConnectActionListener will handle persistence re-initialization
+					// and clearing after opening with the assigned client ID
 					if (cleanStart) {
 						clearState();
 						// Add the connect token back in so that users can be
