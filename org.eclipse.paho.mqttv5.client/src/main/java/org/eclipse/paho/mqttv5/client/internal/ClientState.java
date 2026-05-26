@@ -1062,7 +1062,10 @@ public class ClientState implements MqttState {
 					// Fix: Don't clear state if server assigned a client ID
 					// The ConnectActionListener will handle persistence re-initialization
 					// and clearing after opening with the assigned client ID
-					if (cleanStart) {
+					MqttConnAck connAck = (MqttConnAck) ack;
+					Boolean hasAssignedClientId = connAck.getProperties() != null
+						&& connAck.getProperties().getAssignedClientIdentifier() != null;
+					if (cleanStart && !hasAssignedClientId) {
 						clearState();
 						// Add the connect token back in so that users can be
 						// notified when connect completes.
