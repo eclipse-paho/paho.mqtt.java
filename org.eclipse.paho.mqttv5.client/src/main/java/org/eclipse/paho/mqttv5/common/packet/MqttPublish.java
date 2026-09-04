@@ -88,6 +88,13 @@ public class MqttPublish extends MqttPersistableWireMessage {
 		super(MqttWireMessage.MESSAGE_TYPE_PUBLISH);
 		this.properties = new MqttProperties(validProperties);
 		this.qos = (info >> 1) & 0x03;
+		if (this.qos > 2) {
+			// [MQTT-3.3.1-4] A PUBLISH packet MUST NOT have both QoS bits set to 1;
+			// a receiver MUST treat it as a Malformed Packet and close the connection.
+			// Rejecting it here keeps the bad QoS from reaching MqttMessage.validateQos(),
+			// whose IllegalArgumentException would otherwise escape on a callback thread (#394).
+			throw new MqttException(MqttException.REASON_CODE_MALFORMED_PACKET);
+		}
 		if ((info & 0x01) == 0x01) {
 			this.retained = true;
 		}

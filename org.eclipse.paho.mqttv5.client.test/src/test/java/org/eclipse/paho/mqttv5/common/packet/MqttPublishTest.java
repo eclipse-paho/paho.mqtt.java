@@ -94,7 +94,43 @@ public class MqttPublishTest {
 		
 	}
 
-	
+	/**
+	 * A PUBLISH whose fixed-header QoS bits are both set is a Malformed Packet
+	 * [MQTT-3.3.1-4]. It must be reported as an MqttException the receiver can
+	 * act on, never as the IllegalArgumentException from
+	 * MqttMessage.validateQos() (issue #394).
+	 */
+	@Test
+	public void testDecodingMqttPublishWithBothQosBitsSetIsMalformed() throws IOException {
+		int[] malformedFlags = { 0x06, 0x07, 0x0E, 0x0F }; // QoS 3 with every dup/retain combination
+		for (int flags : malformedFlags) {
+			ByteArrayOutputStream body = new ByteArrayOutputStream();
+			byte[] topicBytes = topic.getBytes("UTF-8");
+			body.write(topicBytes.length >> 8);
+			body.write(topicBytes.length & 0xFF);
+			body.write(topicBytes);
+			body.write(messageId >> 8); // QoS > 0 carries a packet identifier
+			body.write(messageId & 0xFF);
+			body.write(MqttWireMessage.encodeVariableByteInteger(0)); // no properties
+			body.write(payloadMessage.getBytes());
+
+			ByteArrayOutputStream packet = new ByteArrayOutputStream();
+			packet.write((MqttWireMessage.MESSAGE_TYPE_PUBLISH << 4) | flags);
+			packet.write(MqttWireMessage.encodeVariableByteInteger(body.size()));
+			packet.write(body.toByteArray());
+
+			try {
+				MqttWireMessage.createWireMessage(packet.toByteArray());
+				Assert.fail("flags 0x" + Integer.toHexString(flags) + ": a PUBLISH with QoS 3 must be rejected");
+			} catch (MqttException expected) {
+				Assert.assertEquals("flags 0x" + Integer.toHexString(flags),
+						MqttException.REASON_CODE_MALFORMED_PACKET, expected.getReasonCode());
+			} catch (RuntimeException unexpected) {
+				Assert.fail("flags 0x" + Integer.toHexString(flags) + ": expected an MqttException, got " + unexpected);
+			}
+		}
+	}
+
 	private MqttPublish generateMqttPublishPacket(){
 		MqttProperties properties = new MqttProperties();
 		MqttMessage message = new MqttMessage(payloadMessage.getBytes());

@@ -221,6 +221,19 @@ public class CommsReceiver implements Runnable {
 						}
 					}
 				}
+				catch (RuntimeException re) {
+					// A malformed packet, or a defect in the packet decoders, must never
+					// kill this thread: an uncaught exception here crashes the whole
+					// process on Android, and on any JVM it leaves a client that still
+					// looks connected but will never receive again (#394). Treat it like
+					// any other fatal receive error so connectionLost() is delivered.
+					//@TRACE 858=Stopping due to unexpected RuntimeException
+					log.fine(CLASS_NAME,methodName,"858",null,re);
+					synchronized (lifecycle) {
+						target_state = State.STOPPED;
+					}
+					clientComms.shutdownConnection(token, new MqttException(MqttException.REASON_CODE_UNEXPECTED_ERROR, re));
+				}
 				finally {
 					synchronized (lifecycle) {
 						current_state = State.RUNNING;
