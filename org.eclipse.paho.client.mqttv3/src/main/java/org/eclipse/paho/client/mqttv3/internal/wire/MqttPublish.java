@@ -23,6 +23,7 @@ import java.io.IOException;
 
 import org.eclipse.paho.client.mqttv3.MqttException;
 import org.eclipse.paho.client.mqttv3.MqttMessage;
+import org.eclipse.paho.client.mqttv3.internal.ExceptionHelper;
 
 /**
  * An on-the-wire representation of an MQTT SEND message.
@@ -49,8 +50,17 @@ public class MqttPublish extends MqttPersistableWireMessage {
 	 */
 	public MqttPublish(byte info, byte[] data) throws MqttException, IOException  {
 		super(MqttWireMessage.MESSAGE_TYPE_PUBLISH);
+		int qos = (info >> 1) & 0x03;
+		if (qos > 2) {
+			// [MQTT-3.3.1-4] A PUBLISH packet MUST NOT have both QoS bits set to 1,
+			// and a client that receives one MUST close the network connection.
+			// Report it as an invalid message so the receiver shuts the connection
+			// down cleanly, instead of letting the IllegalArgumentException from
+			// MqttMessage.validateQos() escape and kill the receiver thread (#394).
+			throw ExceptionHelper.createMqttException(MqttException.REASON_CODE_INVALID_MESSAGE);
+		}
 		message = new MqttReceivedMessage();
-		message.setQos((info >> 1) & 0x03);
+		message.setQos(qos);
 		if ((info & 0x01) == 0x01) {
 			message.setRetained(true);
 		}
