@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.eclipse.paho.mqttv5.client.IMqttMessageListener;
 import org.eclipse.paho.mqttv5.client.MqttActionListener;
 import org.eclipse.paho.mqttv5.client.MqttCallback;
+import org.eclipse.paho.mqttv5.client.MqttClientException;
 import org.eclipse.paho.mqttv5.client.MqttDisconnectResponse;
 import org.eclipse.paho.mqttv5.client.MqttToken;
 import org.eclipse.paho.mqttv5.client.logging.Logger;
@@ -64,7 +65,7 @@ public class CommsCallback implements Runnable {
 	private ArrayList<MqttPublish> messageQueue;
 	private ArrayList<MqttToken> completeQueue;
 
-	private enum State {STOPPED, RUNNING, QUIESCING}
+	private enum State {STOPPED, RUNNING, QUIESCING, STARTING}
 
 	private State current_state = State.STOPPED;
 	private State target_state = State.STOPPED;	
@@ -94,16 +95,60 @@ public class CommsCallback implements Runnable {
 	}
 
 	/**
-	 * Starts up the Callback thread.
+	 * Starts up the Callback thread and waits until it runs, for at most the
+	 * connection timeout of the client's connection options (no limit if it is 0
+	 * or no connect has been requested), see
+	 * {@link #start(String, ExecutorService, long)}.
 	 * 
 	 * @param threadName
 	 *            The name of the thread
 	 * @param executorService
 	 *            the {@link ExecutorService}
+	 * @throws MqttException
+	 *             if the callback did not start, see
+	 *             {@link #start(String, ExecutorService, long)}
 	 */
-	public void start(String threadName, ExecutorService executorService) {
+	public void start(String threadName, ExecutorService executorService) throws MqttException {
+		start(threadName, executorService, clientComms.getWorkerStartTimeout());
+	}
+
+	/**
+	 * Starts up the Callback thread and waits until it runs.
+	 * <p>
+	 * A callback thread of an earlier connection that has been asked to stop but
+	 * has not ended yet is waited for first, so that only one runs. The wait ends
+	 * when the callback runs, when its task ends or is cancelled before it could
+	 * run, when the start timeout expires or when the calling thread is
+	 * interrupted. In every case but the first the callback is not running when
+	 * this method returns and an exception is thrown.
+	 *
+	 * @param threadName
+	 *            The name of the thread
+	 * @param executorService
+	 *            the {@link ExecutorService}
+	 * @param startTimeout
+	 *            the longest time to wait, in milliseconds; 0 waits without limit
+	 * @throws MqttException
+	 *             if the task could not be submitted or ended before it was seen
+	 *             running (reason {@link MqttClientException#REASON_CODE_CONNECTION_LOST}),
+	 *             if the start timeout expired (reason
+	 *             {@link MqttClientException#REASON_CODE_CLIENT_TIMEOUT}) or if the
+	 *             calling thread was interrupted (the cause is the
+	 *             {@link InterruptedException}; the interrupt status is restored)
+	 */
+	public void start(String threadName, ExecutorService executorService, long startTimeout) throws MqttException {
 		this.threadName = threadName;
+		final String methodName = "start";
+		long deadline = startTimeout > 0 ? System.nanoTime() + startTimeout * 1000000L : 0;
 		synchronized (lifecycle) {
+			// A callback thread that was asked to stop may still be finishing
+			while (current_state != State.STOPPED && target_state != State.RUNNING) {
+				if (current_state == State.STARTING && callbackFuture != null && callbackFuture.isDone()) {
+					current_state = State.STOPPED;
+					break;
+				}
+				awaitLifecycle(deadline, methodName);
+			}
 			if (current_state == State.STOPPED) {
 				// Preparatory work before starting the background thread.
 				// For safety ensure any old events are cleared.
@@ -112,16 +157,85 @@ public class CommsCallback implements Runnable {
 					completeQueue.clear();
 				}
 				target_state = State.RUNNING;
-				if (executorService == null) {
-					new Thread(this).start();
-				} else {
-					callbackFuture = executorService.submit(this);
+				current_state = State.STARTING;
+				callbackFuture = null;
+				try {
+					if (executorService == null) {
+						new Thread(this).start();
+					} else {
+						callbackFuture = executorService.submit(this);
+					}
+				} catch (RuntimeException ex) {
+					// For example a RejectedExecutionException from an executor that has been shut down
+					current_state = State.STOPPED;
+					target_state = State.STOPPED;
+					lifecycle.notifyAll();
+					// @TRACE 702=callback did not start
+					log.fine(CLASS_NAME, methodName, "702", null, ex);
+					throw new MqttException(MqttClientException.REASON_CODE_CONNECTION_LOST, ex);
+				}
+			}
+			while (current_state == State.STARTING && target_state == State.RUNNING) {
+				if (callbackFuture != null && callbackFuture.isDone()) {
+					// Cancelled (or ended) before run() could mark the callback as running
+					current_state = State.STOPPED;
+					target_state = State.STOPPED;
+					break;
+				}
+				awaitLifecycle(deadline, methodName);
+			}
+			if (!isRunning()) {
+				// @TRACE 702=callback did not start
+				log.fine(CLASS_NAME, methodName, "702");
+				throw new MqttException(MqttClientException.REASON_CODE_CONNECTION_LOST);
+			}
+		}
+	}
+
+	/**
+	 * Waits up to 100 ms for a change of the lifecycle state. Called holding the
+	 * lifecycle lock. On timeout or interrupt the start is given up.
+	 */
+	private void awaitLifecycle(long deadline, String methodName) throws MqttException {
+		long wait = 100;
+		if (deadline != 0) {
+			long left = (deadline - System.nanoTime()) / 1000000L;
+			if (left <= 0) {
+				abandonStart();
+				// @TRACE 702=callback did not start
+				log.fine(CLASS_NAME, methodName, "702");
+				throw new MqttException(MqttClientException.REASON_CODE_CLIENT_TIMEOUT);
+			}
+			wait = Math.min(wait, left);
+		}
+		try {
+			lifecycle.wait(wait);
+		} catch (InterruptedException e) {
+			abandonStart();
+			Thread.currentThread().interrupt();
+			// @TRACE 702=callback did not start
+			log.fine(CLASS_NAME, methodName, "702", null, e);
+			throw new MqttException(e);
+		}
+	}
+
+	/**
+	 * Gives up a start that has not run yet: the task is cancelled if possible,
+	 * and if it runs after all it ends at once. A callback thread of an earlier
+	 * connection that is still finishing is left to end. Called holding the
+	 * lifecycle lock.
+	 */
+	private void abandonStart() {
+		if (current_state == State.STARTING) {
+			target_state = State.STOPPED;
+			if (callbackFuture != null) {
+				callbackFuture.cancel(false);
+				if (callbackFuture.isDone()) {
+					current_state = State.STOPPED;
 				}
 			}
 		}
-		while (!isRunning()) {
-			try { Thread.sleep(100); } catch (Exception e) { }
-		}			
+		lifecycle.notifyAll();
 	}
 
 	/**
@@ -173,11 +287,18 @@ public class CommsCallback implements Runnable {
 
 	public void run() {
 		final String methodName = "run";
-		callbackThread = Thread.currentThread();
-		callbackThread.setName(threadName);
-		
+		Thread.currentThread().setName(threadName);
+
 		synchronized (lifecycle) {
+			if (target_state != State.RUNNING) {
+				// Stopped or abandoned before it could run
+				current_state = State.STOPPED;
+				lifecycle.notifyAll();
+				return;
+			}
+			callbackThread = Thread.currentThread();
 			current_state = State.RUNNING;
+			lifecycle.notifyAll();
 		}
 
 		while (isRunning()) {
@@ -250,8 +371,11 @@ public class CommsCallback implements Runnable {
 		}
 		synchronized (lifecycle) {
 			current_state = State.STOPPED;
+			if (callbackThread == Thread.currentThread()) {
+				callbackThread = null;
+			}
+			lifecycle.notifyAll();
 		}
-		callbackThread = null;
 	}
 
 	private void handleActionComplete(MqttToken token) throws MqttException {
