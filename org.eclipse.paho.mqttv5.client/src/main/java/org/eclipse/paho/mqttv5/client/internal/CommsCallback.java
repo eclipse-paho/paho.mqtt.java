@@ -151,10 +151,11 @@ public class CommsCallback implements Runnable {
 			}
 			if (current_state == State.STOPPED) {
 				// Preparatory work before starting the background thread.
-				// For safety ensure any old events are cleared.
+				// For safety ensure any old messages are cleared. Completions are kept:
+				// a token queued while an earlier callback thread was ending is delivered
+				// by the new one instead of being lost.
 				synchronized (workAvailable) {
 					messageQueue.clear();
-					completeQueue.clear();
 				}
 				target_state = State.RUNNING;
 				current_state = State.STARTING;
@@ -369,6 +370,27 @@ public class CommsCallback implements Runnable {
 				}
 			}
 		}
+
+		// Deliver the completions queued before the callback was stopped, so that no
+		// token is left without its notification (for example the failure of a connect
+		// whose connection was dropped while this thread was starting). Once isRunning()
+		// is false, asyncOperationComplete() no longer queues but notifies directly.
+		while (true) {
+			MqttToken token;
+			synchronized (workAvailable) {
+				if (completeQueue.isEmpty()) {
+					break;
+				}
+				token = completeQueue.remove(0);
+			}
+			try {
+				handleActionComplete(token);
+			} catch (Throwable ex) {
+				// @TRACE 714=callback threw exception
+				log.fine(CLASS_NAME, methodName, "714", null, ex);
+			}
+		}
+
 		synchronized (lifecycle) {
 			current_state = State.STOPPED;
 			if (callbackThread == Thread.currentThread()) {
@@ -630,6 +652,7 @@ public class CommsCallback implements Runnable {
 	public void asyncOperationComplete(MqttToken token) {
 		final String methodName = "asyncOperationComplete";
 
+		boolean queued = false;
 		if (isRunning()) {
 			// invoke callbacks on callback thread
 			synchronized (workAvailable) {
@@ -638,7 +661,16 @@ public class CommsCallback implements Runnable {
 				log.fine(CLASS_NAME, methodName, "715", new Object[] { token.internalTok.getKey() });
 				workAvailable.notifyAll();
 			}
-		} else {
+			queued = true;
+			if (!isRunning()) {
+				// The callback was stopped meanwhile and its thread may already have
+				// delivered its last completions: deliver the token here unless it was taken
+				synchronized (workAvailable) {
+					queued = !completeQueue.remove(token);
+				}
+			}
+		}
+		if (!queued) {
 			// invoke async callback on invokers thread
 			try {
 				handleActionComplete(token);
