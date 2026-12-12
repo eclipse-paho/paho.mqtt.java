@@ -810,18 +810,17 @@ public class ClientComms {
 				mqttEx = ExceptionHelper.createMqttException(ex);
 			}
 
-			if (mqttEx != null) {
-				if (isCurrentConnectAttempt(attempt)) {
-					shutdownConnection(conToken, mqttEx, null);
-				} else {
-					// This attempt has already been shut down, for example by the receiver
-					// when the peer closed the connection; that shutdown has notified the
-					// connect token, so it is not shut down again. Workers this task started
-					// after that shutdown are stopped, as long as no newer attempt uses them.
-					// @TRACE 225=connect attempt already shut down: {0}
-					log.fine(CLASS_NAME, methodName, "225", new Object[] { mqttEx });
-					stopWorkersOfEndedAttempt(attempt);
-				}
+			if (mqttEx != null && isCurrentConnectAttempt(attempt)) {
+				shutdownConnection(conToken, mqttEx, null);
+			} else if (isConnectAttemptEnded(attempt)) {
+				// This attempt has been shut down while this task was starting it, for
+				// example by the receiver when the peer closed the connection; that shutdown
+				// has notified the connect token, so it is not shut down again. It may have
+				// run before this task started the sender or the callback: stop the workers
+				// again, so that none started after the shutdown is left running.
+				// @TRACE 225=connect attempt already shut down: {0}
+				log.fine(CLASS_NAME, methodName, "225", new Object[] { mqttEx });
+				stopWorkersOfEndedAttempt(attempt);
 			}
 		}
 	}
@@ -837,12 +836,12 @@ public class ClientComms {
 	}
 
 	/**
-	 * Whether a connect attempt is the latest one and has ended without a newer
-	 * connect having started.
+	 * Whether a connect attempt has been shut down or is being shut down, or a
+	 * newer attempt has started.
 	 */
-	private boolean isLatestConnectAttemptEnded(long attempt) {
+	private boolean isConnectAttemptEnded(long attempt) {
 		synchronized (conLock) {
-			return attempt == connectAttempt && isDisconnected() && !stoppingComms;
+			return attempt != connectAttempt || stoppingComms || isDisconnecting() || isDisconnected() || isClosed();
 		}
 	}
 
@@ -853,30 +852,31 @@ public class ClientComms {
 	}
 
 	/**
-	 * Stops the workers of a connect attempt that has ended, if it is still the
-	 * latest attempt, without notifying any token. Workers that are not running
-	 * are left as they are.
+	 * Stops the workers of a connect attempt that has ended, without notifying
+	 * any token, unless a newer attempt has started or the client is connected
+	 * or connecting again (the workers are then that attempt's). A shutdown that
+	 * is still in progress may stop them as well; stopping twice is harmless.
+	 * The callback is stopped holding conLock, so that no newer attempt can
+	 * start it in between; its queued completions are still delivered.
 	 */
 	private void stopWorkersOfEndedAttempt(long attempt) {
 		CommsReceiver endedReceiver;
 		CommsSender endedSender;
-		CommsCallback endedCallback;
 		synchronized (conLock) {
-			if (!isLatestConnectAttemptEnded(attempt)) {
+			if (attempt != connectAttempt || isConnected() || isConnecting()) {
 				return;
 			}
 			endedReceiver = receiver;
 			endedSender = sender;
-			endedCallback = callback;
+			if (callback != null) {
+				callback.stop();
+			}
 		}
 		if (endedReceiver != null) {
 			endedReceiver.stop();
 		}
 		if (endedSender != null) {
 			endedSender.stop();
-		}
-		if (endedCallback != null) {
-			endedCallback.stop();
 		}
 	}
 
