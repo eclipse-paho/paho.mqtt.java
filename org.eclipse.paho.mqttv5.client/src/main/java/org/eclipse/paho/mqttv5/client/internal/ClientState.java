@@ -137,6 +137,8 @@ public class ClientState implements MqttState {
 	private int pingOutstanding = 0;
 
 	private boolean connected = false;
+	/** Set by {@link #close()}; guarded by queueLock. */
+	private boolean closed = false;
 
 	private ConcurrentHashMap<Integer, MqttWireMessage> outboundQoS2 = null;
 	private ConcurrentHashMap<Integer, MqttWireMessage> outboundQoS1 = null;
@@ -820,6 +822,12 @@ public class ClientState implements MqttState {
 		synchronized (queueLock) {
 			while (result == null) {
 
+				if (closed) {
+					// @TRACE 621=no outstanding flows and not connected
+					log.fine(CLASS_NAME, methodName, "621");
+					return null;
+				}
+
 				// If there is no work wait until there is work.
 				// If the inflight window is full and no flows are pending wait until space is
 				// freed.
@@ -841,7 +849,8 @@ public class ClientState implements MqttState {
 				// Handle the case where not connected. This should only be the case if:
 				// - in the process of disconnecting / shutting down
 				// - in the process of connecting
-				if (pendingFlows == null || (!connected && (pendingFlows.isEmpty()
+				// - closed
+				if (closed || pendingFlows == null || (!connected && (pendingFlows.isEmpty()
 						|| !((MqttWireMessage) pendingFlows.elementAt(0) instanceof MqttConnect)))) {
 					// @TRACE 621=no outstanding flows and not connected
 					log.fine(CLASS_NAME, methodName, "621");
@@ -1572,28 +1581,23 @@ public class ClientState implements MqttState {
 	 * disconnect / connect cycle.
 	 */
 	protected void close() {
-		inUseMsgIds.clear();
-		if (pendingMessages != null) {
+		// The collections are emptied but not set to null: a worker that is still
+		// running (for example a sender that has not ended yet) may read them, and
+		// must find them empty instead of failing with a NullPointerException.
+		// get() returns null once closed is set, so a sender ends.
+		synchronized (queueLock) {
+			closed = true;
+			inUseMsgIds.clear();
 			pendingMessages.clear();
+			pendingFlows.clear();
+			outboundQoS2.clear();
+			outboundQoS1.clear();
+			outboundQoS0.clear();
+			inboundQoS2.clear();
+			tokenStore.clear();
+			pingCommand = null;
+			queueLock.notifyAll();
 		}
-		pendingFlows.clear();
-		outboundQoS2.clear();
-		outboundQoS1.clear();
-		outboundQoS0.clear();
-		inboundQoS2.clear();
-		tokenStore.clear();
-		inUseMsgIds = null;
-		pendingMessages = null;
-		pendingFlows = null;
-		outboundQoS2 = null;
-		outboundQoS1 = null;
-		outboundQoS0 = null;
-		inboundQoS2 = null;
-		tokenStore = null;
-		callback = null;
-		clientComms = null;
-		persistence = null;
-		pingCommand = null;
 	}
 
 	/*

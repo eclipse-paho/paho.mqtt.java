@@ -76,6 +76,7 @@ public class ClientComms {
 	private MqttPingSender pingSender;
 	private CommsTokenStore tokenStore;
 	private boolean stoppingComms = false;
+	private long connectAttempt = 0; // Guarded by conLock; identifies the current connect attempt
 
 	private byte conState = DISCONNECTED;
 	private final Object conLock = new Object(); // Used to synchronize connection state
@@ -415,9 +416,12 @@ public class ClientComms {
 			callback.stop();
 		}
 
-		// Stop the thread that handles inbound work from the network
-		if (receiver != null) {
-			receiver.stop();
+		// Stop the thread that handles inbound work from the network. It may be
+		// blocked in a read, so it is asked to stop now and waited for once the
+		// network module has been stopped, which ends the read.
+		CommsReceiver stoppingReceiver = receiver;
+		if (stoppingReceiver != null) {
+			stoppingReceiver.requestStop();
 		}
 
 		// Stop the network module, send and receive now not possible
@@ -430,6 +434,10 @@ public class ClientComms {
 			}
 		} catch (Exception ioe) {
 			// Ignore as we are shutting down
+		}
+
+		if (stoppingReceiver != null) {
+			stoppingReceiver.awaitStop(CommsReceiver.STOP_TIMEOUT);
 		}
 
 		// Stop any new tokens being saved by app and throwing an exception if they do
@@ -741,12 +749,14 @@ public class ClientComms {
 		MqttToken conToken;
 		MqttConnect conPacket;
 		private String threadName;
+		private final long attempt; // the connect attempt this task belongs to
 
 		ConnectBG(ClientComms cc, MqttToken cToken, MqttConnect cPacket, ExecutorService executorService) {
 			clientComms = cc;
 			conToken = cToken;
 			conPacket = cPacket;
 			threadName = "MQTT Con: " + getClient().getClientId();
+			attempt = ++connectAttempt; // constructed under conLock in connect()
 		}
 
 		void start() {
@@ -783,6 +793,9 @@ public class ClientComms {
 				networkModule.start();
 				receiver = new CommsReceiver(clientComms, clientState, tokenStore, networkModule.getInputStream());
 				receiver.start("MQTT Rec: " + getClient().getClientId(), executorService);
+				// The receiver shuts the connection down itself if the peer closes it, possibly
+				// before the receiver was seen running; then this attempt is over.
+				checkConnectAttempt(attempt);
 				sender = new CommsSender(clientComms, clientState, tokenStore, networkModule.getOutputStream());
 				sender.start("MQTT Snd: " + getClient().getClientId(), executorService);
 				callback.start("MQTT Call: " + getClient().getClientId(), executorService);
@@ -797,10 +810,86 @@ public class ClientComms {
 				mqttEx = ExceptionHelper.createMqttException(ex);
 			}
 
-			if (mqttEx != null) {
+			if (mqttEx != null && isCurrentConnectAttempt(attempt)) {
 				shutdownConnection(conToken, mqttEx, null);
+			} else if (isConnectAttemptEnded(attempt)) {
+				// This attempt has been shut down while this task was starting it, for
+				// example by the receiver when the peer closed the connection; that shutdown
+				// has notified the connect token, so it is not shut down again. It may have
+				// run before this task started the sender or the callback: stop the workers
+				// again, so that none started after the shutdown is left running.
+				// @TRACE 225=connect attempt already shut down: {0}
+				log.fine(CLASS_NAME, methodName, "225", new Object[] { mqttEx });
+				stopWorkersOfEndedAttempt(attempt);
 			}
 		}
+	}
+
+	/**
+	 * Whether a connect attempt is still the current one and has not been shut
+	 * down or started to shut down.
+	 */
+	private boolean isCurrentConnectAttempt(long attempt) {
+		synchronized (conLock) {
+			return attempt == connectAttempt && isConnecting() && !stoppingComms;
+		}
+	}
+
+	/**
+	 * Whether a connect attempt has been shut down or is being shut down, or a
+	 * newer attempt has started.
+	 */
+	private boolean isConnectAttemptEnded(long attempt) {
+		synchronized (conLock) {
+			return attempt != connectAttempt || stoppingComms || isDisconnecting() || isDisconnected() || isClosed();
+		}
+	}
+
+	private void checkConnectAttempt(long attempt) throws MqttException {
+		if (!isCurrentConnectAttempt(attempt)) {
+			throw new MqttException(MqttClientException.REASON_CODE_CONNECTION_LOST);
+		}
+	}
+
+	/**
+	 * Stops the workers of a connect attempt that has ended, without notifying
+	 * any token, unless a newer attempt has started or the client is connected
+	 * or connecting again (the workers are then that attempt's). A shutdown that
+	 * is still in progress may stop them as well; stopping twice is harmless.
+	 * The callback is stopped holding conLock, so that no newer attempt can
+	 * start it in between; its queued completions are still delivered.
+	 */
+	private void stopWorkersOfEndedAttempt(long attempt) {
+		CommsReceiver endedReceiver;
+		CommsSender endedSender;
+		synchronized (conLock) {
+			if (attempt != connectAttempt || isConnected() || isConnecting()) {
+				return;
+			}
+			endedReceiver = receiver;
+			endedSender = sender;
+			if (callback != null) {
+				callback.stop();
+			}
+		}
+		if (endedReceiver != null) {
+			endedReceiver.stop();
+		}
+		if (endedSender != null) {
+			endedSender.stop();
+		}
+	}
+
+	/**
+	 * The longest time a worker may take to start during a connect: the
+	 * connection timeout of the current connection options, in milliseconds;
+	 * 0 for no limit.
+	 *
+	 * @return the start timeout in milliseconds
+	 */
+	long getWorkerStartTimeout() {
+		MqttConnectionOptions options = conOptions;
+		return options == null ? 0 : options.getConnectionTimeout() * 1000L;
 	}
 
 	// Kick off the disconnect processing in the background so that it does not

@@ -39,6 +39,11 @@ public class CommsReceiver implements Runnable {
 
 	private enum State {STOPPED, RUNNING, STARTING, RECEIVING}
 
+	/**
+	 * The longest time {@link #stop()} waits for the receiver to end, in milliseconds.
+	 */
+	static final long STOP_TIMEOUT = 10000;
+
 	private State current_state = State.STOPPED;
 	private State target_state = State.STOPPED;
 	private final Object lifecycle = new Object();
@@ -60,68 +65,232 @@ public class CommsReceiver implements Runnable {
 	}
 
 	/**
-	 * Starts up the Receiver's thread.
-	 * 
+	 * Starts up the Receiver's thread and waits until it runs, for at most the
+	 * connection timeout of the client's connection options (no limit if it is 0
+	 * or no connect has been requested), see
+	 * {@link #start(String, ExecutorService, long)}.
+	 *
 	 * @param threadName
 	 *            the thread name.
 	 * @param executorService
 	 *            used to execute the thread
+	 * @throws MqttException
+	 *             if the receiver did not start, see
+	 *             {@link #start(String, ExecutorService, long)}
 	 */
-	public void start(String threadName, ExecutorService executorService) {
+	public void start(String threadName, ExecutorService executorService) throws MqttException {
+		start(threadName, executorService, clientComms.getWorkerStartTimeout());
+	}
+
+	/**
+	 * Starts up the Receiver's thread and waits until it runs.
+	 * <p>
+	 * The wait ends when the receiver runs, when its task ends or is cancelled
+	 * before it could run (for example a peer that closed the connection before
+	 * the receiver was seen running), when the start timeout expires or when the
+	 * calling thread is interrupted. In every case but the first the receiver is
+	 * not running when this method returns and an exception is thrown.
+	 *
+	 * @param threadName
+	 *            the thread name.
+	 * @param executorService
+	 *            used to execute the thread
+	 * @param startTimeout
+	 *            the longest time to wait for the receiver to run, in
+	 *            milliseconds; 0 waits without limit
+	 * @throws MqttException
+	 *             if the task could not be submitted or ended before it was seen
+	 *             running (reason {@link MqttClientException#REASON_CODE_CONNECTION_LOST}),
+	 *             if the start timeout expired (reason
+	 *             {@link MqttClientException#REASON_CODE_CLIENT_TIMEOUT}) or if the
+	 *             calling thread was interrupted (the cause is the
+	 *             {@link InterruptedException}; the interrupt status is restored)
+	 */
+	public void start(String threadName, ExecutorService executorService, long startTimeout) throws MqttException {
 		this.threadName = threadName;
 		final String methodName = "start";
 		// @TRACE 855=starting
 		log.fine(CLASS_NAME, methodName, "855");
+		long deadline = startTimeout > 0 ? System.nanoTime() + startTimeout * 1000000L : 0;
 		synchronized (lifecycle) {
 			if (current_state == State.STOPPED && target_state == State.STOPPED) {
 				target_state = State.RUNNING;
-				if (executorService == null) {
-					new Thread(this).start();
-				} else {
-					receiverFuture = executorService.submit(this);
+				current_state = State.STARTING;
+				receiverFuture = null;
+				try {
+					if (executorService == null) {
+						new Thread(this).start();
+					} else {
+						receiverFuture = executorService.submit(this);
+					}
+				} catch (RuntimeException ex) {
+					// For example a RejectedExecutionException from an executor that has been shut down
+					current_state = State.STOPPED;
+					target_state = State.STOPPED;
+					lifecycle.notifyAll();
+					// @TRACE 860=receiver did not start
+					log.fine(CLASS_NAME, methodName, "860", null, ex);
+					throw new MqttException(MqttClientException.REASON_CODE_CONNECTION_LOST, ex);
 				}
 			}
-		}
-		while (!isRunning()) {
-			try { Thread.sleep(100); } catch (Exception e) { }
+			while (current_state == State.STARTING && target_state == State.RUNNING) {
+				if (receiverFuture != null && receiverFuture.isDone()) {
+					// Cancelled (or ended) before run() could mark the receiver as running
+					current_state = State.STOPPED;
+					target_state = State.STOPPED;
+					break;
+				}
+				long wait = 100;
+				if (deadline != 0) {
+					long left = (deadline - System.nanoTime()) / 1000000L;
+					if (left <= 0) {
+						abandonStart();
+						// @TRACE 860=receiver did not start
+						log.fine(CLASS_NAME, methodName, "860");
+						throw new MqttException(MqttClientException.REASON_CODE_CLIENT_TIMEOUT);
+					}
+					wait = Math.min(wait, left);
+				}
+				try {
+					lifecycle.wait(wait);
+				} catch (InterruptedException e) {
+					abandonStart();
+					Thread.currentThread().interrupt();
+					// @TRACE 860=receiver did not start
+					log.fine(CLASS_NAME, methodName, "860", null, e);
+					throw new MqttException(e);
+				}
+			}
+			if (!isRunning()) {
+				// The receiver ended (or was stopped) before it was seen running, for example
+				// because the peer closed the connection at once.
+				// @TRACE 860=receiver did not start
+				log.fine(CLASS_NAME, methodName, "860");
+				throw new MqttException(MqttClientException.REASON_CODE_CONNECTION_LOST);
+			}
 		}
 	}
 
 	/**
-	 * Stops the Receiver's thread. This call will block.
+	 * Gives up a start that has not run yet: the task is cancelled if possible,
+	 * and if it runs after all it ends at once. Called holding the lifecycle lock.
 	 */
-	public void stop() {
+	private void abandonStart() {
+		target_state = State.STOPPED;
+		if (receiverFuture != null) {
+			receiverFuture.cancel(false);
+			if (receiverFuture.isDone() && current_state == State.STARTING) {
+				current_state = State.STOPPED;
+			}
+		}
+		lifecycle.notifyAll();
+	}
+
+	/**
+	 * Stops the Receiver's thread. This call blocks until the receiver has ended,
+	 * for at most {@link #STOP_TIMEOUT} milliseconds. Called on the receiver's own
+	 * thread it does not wait; the receiver ends when it returns to its loop.
+	 *
+	 * @return true if the receiver has ended (or is ending on the calling thread),
+	 *         false if it was still running when the timeout expired
+	 */
+	public boolean stop() {
+		requestStop();
+		return awaitStop(STOP_TIMEOUT);
+	}
+
+	/**
+	 * Asks the receiver to stop and returns at once. The receiver ends when its
+	 * current read returns, for example because the network connection was closed.
+	 * Use {@link #awaitStop(long)} to wait for it.
+	 */
+	void requestStop() {
 		final String methodName = "stop";
 		synchronized (lifecycle) {
-			if (receiverFuture != null) {
+			if (receiverFuture != null && recThread != Thread.currentThread()) {
 				receiverFuture.cancel(true);
 			}
 			//@TRACE 850=stopping
 			log.fine(CLASS_NAME,methodName, "850");
-			if (isRunning()) {
-				target_state = State.STOPPED;
+			target_state = State.STOPPED;
+			lifecycle.notifyAll();
+		}
+	}
+
+	/**
+	 * Waits until the receiver has ended. Called on the receiver's own thread it
+	 * returns at once. An interrupt does not end the wait early; the interrupt status
+	 * is restored afterwards.
+	 *
+	 * @param timeout
+	 *            the longest time to wait, in milliseconds
+	 * @return true if the receiver has ended (or is ending on the calling thread),
+	 *         false if it was still running when the timeout expired
+	 */
+	boolean awaitStop(long timeout) {
+		final String methodName = "stop";
+		boolean stopped = false;
+		boolean interrupted = false;
+		long deadline = System.nanoTime() + timeout * 1000000L;
+		synchronized (lifecycle) {
+			if (recThread == Thread.currentThread()) {
+				return true;
+			}
+			while (true) {
+				if (current_state == State.STOPPED) {
+					stopped = true;
+					break;
+				}
+				if (current_state == State.STARTING && receiverFuture != null && receiverFuture.isDone()) {
+					// Cancelled before it ran
+					current_state = State.STOPPED;
+					stopped = true;
+					break;
+				}
+				long left = (deadline - System.nanoTime()) / 1000000L;
+				if (left <= 0) {
+					break;
+				}
+				try {
+					lifecycle.wait(left);
+				} catch (InterruptedException e) {
+					interrupted = true;
+				}
 			}
 		}
-		while (isRunning()) {
-			try { Thread.sleep(100); } catch (Exception e) { }
+		if (interrupted) {
+			Thread.currentThread().interrupt();
 		}
-		//@TRACE 851=stopped
-		log.fine(CLASS_NAME,methodName,"851");
+		if (stopped) {
+			//@TRACE 851=stopped
+			log.fine(CLASS_NAME,methodName,"851");
+		} else {
+			// @TRACE 861=receiver still running {0} ms after it was asked to stop
+			log.warning(CLASS_NAME, methodName, "861", new Object[] { Long.valueOf(timeout) });
+		}
+		return stopped;
 	}
 
 	/**
 	 * Run loop to receive messages from the server.
 	 */
 	public void run() {
-		recThread = Thread.currentThread();
-		recThread.setName(threadName);
+		Thread.currentThread().setName(threadName);
 		final String methodName = "run";
 		MqttToken token = null;
 
 		synchronized (lifecycle) {
+			if (target_state != State.RUNNING) {
+				// Stopped or abandoned before it could run
+				current_state = State.STOPPED;
+				lifecycle.notifyAll();
+				return;
+			}
+			recThread = Thread.currentThread();
 			current_state = State.RUNNING;
+			lifecycle.notifyAll();
 		}
-		
+
 		try {
 			State my_target;
 			synchronized (lifecycle) {
@@ -209,10 +378,11 @@ public class CommsReceiver implements Runnable {
 		} finally {
 			synchronized (lifecycle) {
 				current_state = State.STOPPED;
+				recThread = null;
+				lifecycle.notifyAll();
 			}
 		} // end try
 
-		recThread = null;
 		//@TRACE 854=<
 		log.fine(CLASS_NAME,methodName,"854");
 	}
